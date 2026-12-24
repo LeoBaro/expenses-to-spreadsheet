@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     # Local runtime state file for processed transaction ids (FR-13). Must live on a
     # durable volume that survives restarts. Year-keying is a TR-0 concern (DD-4).
     state_file_path: Path = Path("state/processed_transactions.log")
+    # Telegram prompts awaiting an answer (FR-16), so a restart can remove the stale
+    # ones. Keep it on the same durable volume as the state file.
+    pending_prompts_file_path: Path = Path("state/pending_prompts.json")
 
     # --- HTTP server (TR-0) ---
     # The FastAPI app exposes only a health endpoint; the real work runs on the

@@ -1,8 +1,9 @@
 """FastAPI application factory + lifespan (TR-0).
 
 The Composition Root runs inside the FastAPI ``lifespan``: build the object graph on
-startup, trigger the initial actions (state load FR-13, cache build FR-14, start the
-poll scheduler FR-1, start Telegram long polling), and tear everything down in reverse
+startup, trigger the initial actions (state load FR-13, cache build FR-14, start
+Telegram long polling, remove stale prompts FR-16, start the poll scheduler FR-1), and
+tear everything down in reverse
 on shutdown. The HTTP surface is intentionally tiny — just ``/health``; the real work
 happens on the internal scheduler.
 """
@@ -84,6 +85,15 @@ async def _start_bot(components: Components) -> None:
     logger.info("Telegram long polling started")
 
 
+async def _clear_stale_prompts(components: Components) -> None:
+    """FR-16: remove the prompts a previous run left unanswered. Needs a started bot,
+    and runs before the scheduler so every recorded prompt predates this run. Skipped
+    when the interactive workflow isn't wired (no bot token or chat id)."""
+    if components.conversation is None:
+        return
+    await components.conversation.clear_stale_prompts()  # best-effort, never raises
+
+
 async def _stop_bot(components: Components) -> None:
     if components.bot is None:
         return
@@ -104,6 +114,7 @@ async def lifespan(app: FastAPI):
     components.state.load()  # FR-13: replay processed ids before any polling
     await components.cache.refresh()  # FR-14: initial cache build from the spreadsheet
     await _start_bot(components)
+    await _clear_stale_prompts(components)  # FR-16: before any new prompt is sent
     components.scheduler.start()  # FR-1: internal poll loop
     logger.info(
         "startup complete: polling every %ss (lookback %sd)",

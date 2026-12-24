@@ -96,6 +96,12 @@ what's implemented, but verify against `src/` since the doc can lag.
   401/403 from Enable Banking (the ~90-day consent session lapsing), notifies once via
   Telegram, and keeps looping so recovery is automatic once the user re-runs
   `expenses-consent`.
+- **Stale prompt cleanup** (FR-16): a prompt can only be answered by the run that sent
+  it (workflow state is in memory), and Telegram can't list a chat's messages. So the
+  orchestrator records each prompt it sends in `state/pending_prompts.json`
+  (`PendingPromptStore`), forgets it when the workflow completes, and at startup —
+  after the bot starts, before the scheduler — `clear_stale_prompts()` deletes the
+  leftovers (or marks them expired when Telegram refuses, i.e. older than 48 h).
 - Google Sheets is the only persisted business data (Support sheet: categories +
   merchant rules; Ignore sheet; one sheet per month for expenses). The state file
   (`state/processed_transactions.log`) is runtime-only idempotency data, not business

@@ -1,12 +1,12 @@
 # TR-2. Transaction Processor
 
-> Status: **Implemented** (automatic FR-1/4/5 **and** interactive FR-6→8 paths),
-> unit-tested. The automatic path lives in `processor.py`; the interactive
+> Status: **Implemented** (automatic FR-1/4/5 **and** interactive FR-6→8 paths, plus
+> the FR-16 stale prompt cleanup), unit-tested. The automatic path lives in `processor.py`; the interactive
 > unknown-merchant workflow lives in `conversation.py` (the Processor's conversation
 > orchestrator), which owns all workflow state.
 
 ## Traceability
-- Functional requirements: FR-1, FR-4, FR-5, FR-6, FR-12 (month override), FR-15 (orchestration of the processing flow)
+- Functional requirements: FR-1, FR-4, FR-5, FR-6, FR-12 (month override), FR-15, FR-16 (stale prompt cleanup) (orchestration of the processing flow)
 - Non-functional requirements: —
 - Architecture: [Transaction Processor](../architecture.md) (§2)
 
@@ -40,6 +40,7 @@ flowchart TB
 
     TR1 -->|"new transaction"| FLOW
     FLOW -->|"already processed? · mark processed"| STATE
+    WF -->|"record · forget pending prompt"| STATE
     FLOW -->|"match · categorize · list categories"| ENG
     FLOW -->|"persist expense · rule · pattern"| SHEETS
     FLOW -->|"refresh cache after writes"| CACHE
@@ -67,6 +68,7 @@ external access. The round trip to the Bot (present options → relay selection)
   - sends each option set to the Telegram Bot (TR-6) and receives the user's raw selection back;
   - on completion, persists the rule/pattern and expense via the Sheets Client (TR-4), triggers a cache refresh (TR-5), and marks processed (TR-7).
 - Own the multi-step **workflow state** (which transaction, current step, partial selections); the Bot holds only callback-routing (see TR-6).
+- Keep a durable record (TR-7) of the prompt awaiting an answer and, on startup, have the Bot remove the prompts a previous run left unanswered (FR-16).
 
 ## Design Decisions
 - **Ordering (decided, DD-3):** for a merchant match → **write expense (TR-4) →
@@ -138,10 +140,23 @@ external access. The round trip to the Bot (present options → relay selection)
   when the month was moved (otherwise `None`, so the default path is unchanged); the
   Date column keeps the booking date. The month is shown on the categorize prompts and
   in the confirmation; Ignore ignores it.
+- **Stale prompt cleanup (decided, DD-12, FR-16):** workflow state is in memory only, so
+  a prompt outlives the run that can answer it. Telegram's Bot API cannot list a chat's
+  messages, so the orchestrator **records** each prompt it sends — `(chat id, message
+  id)`, in the pending-prompt record (TR-7 DD-6) — right after `send_options` returns
+  the id (the only place a prompt message is created, DD-9). It **forgets** the prompt
+  when the workflow completes (categorized or ignored). An **aborted** session's prompt
+  stays recorded: it is unanswered, its buttons are inert, and its transaction will be
+  proposed again. On startup `clear_stale_prompts()` asks the Bot to retire every
+  recorded prompt (TR-6: delete, else mark as expired) and then forgets it. A prompt
+  whose removal fails for a transient reason (e.g. network) stays recorded for the next
+  startup. The whole thing is best-effort: neither a failed record write nor a failed
+  removal may break a conversation or stop the application from starting. The
+  transactions are untouched — unprocessed, they come back on the next poll (FR-6).
 - **Decoupling:** both paths depend only on Protocols — the automatic path on `Engine`,
   `ExpenseWriter`, `ProcessedState`, `Notifier`, `UnknownTransactionHandler`; the
   conversation on `ConversationEngine`, `RuleWriter`, `RefreshableCache`, `ProcessedState`,
-  `Presenter` — all satisfied by TR-3/4/5/6/7. The composition root (TR-0) breaks the
+  `Presenter`, `PendingPrompts` — all satisfied by TR-3/4/5/6/7. The composition root (TR-0) breaks the
   bot ⇄ orchestrator and processor ⇄ orchestrator cycles via `bind()` / `set_reprocess()`.
 
 ## Data Model / Contracts
@@ -152,7 +167,7 @@ and a formatted FR-5 notification string. Ports are defined in
 
 ## Interfaces
 - Inbound: `Transaction` from Poller (TR-1); user selections relayed by the Bot (TR-6).
-- Outbound: Categorization Engine (TR-3) — matching, candidates, **and category listing (FR-7)**; Sheets Client (TR-4) — persist expense/rule/pattern; Cache Manager (TR-5) — refresh after writes; Telegram Bot (TR-6) — present options / collect answers; State Manager (TR-7) — processed check + mark.
+- Outbound: Categorization Engine (TR-3) — matching, candidates, **and category listing (FR-7)**; Sheets Client (TR-4) — persist expense/rule/pattern; Cache Manager (TR-5) — refresh after writes; Telegram Bot (TR-6) — present options / collect answers; State Manager (TR-7) — processed check + mark, and the pending-prompt record (FR-16).
 
 ## Dependencies
 - TR-3, TR-4, TR-5, TR-6, TR-7.
@@ -160,6 +175,11 @@ and a formatted FR-5 notification string. Ports are defined in
 ## Risks & Assumptions
 - Non-atomic Sheets writes + local state file mean the failure window must be explicitly defined and tolerated.
 - Assumes a notification failure (FR-5) should not block marking processed — needs confirmation.
+- FR-16: a crash between sending a prompt and recording it leaves that one prompt
+  unrecorded, so it is not removed at the next startup (accepted: a tiny window, and
+  the only effect is one leftover message).
+- FR-16 only acts at startup. A prompt abandoned by an aborted session stays in the
+  chat, inert, until the next restart.
 
 ## Open Questions
 - ✅ Expense write succeeds but mark fails → transaction is reprocessed next cycle (at-least-once, DD-3); a duplicate row is the accepted, easily-corrected outcome.
@@ -183,8 +203,16 @@ It owns the `Session` workflow state (transaction, `Step`, partial selections), 
 one-active-plus-FIFO-queue discipline, the step machine
 (`ACTION→PRIMARY→SECONDARY→MERCHANT` for FR-7, `ACTION→IGNORE` for FR-8), and every
 terminal write (Support/Ignore update → cache refresh → expense write → mark processed).
-The five Protocols it needs (`ConversationEngine`, `RuleWriter`, `RefreshableCache`,
-`Presenter`, and `ProcessedState`) are defined alongside it / in `ports.py`.
+The six Protocols it needs (`ConversationEngine`, `RuleWriter`, `RefreshableCache`,
+`Presenter`, `PendingPrompts`, and `ProcessedState`) are defined alongside it / in
+`ports.py`.
+
+FR-16 (DD-12) is three small pieces of the same class: `_record_prompt` (called from
+`_show` when a prompt is sent as a new message), `_complete` (the two terminal
+finishes: end the session and forget its prompt; `_abort` does not forget), and
+`clear_stale_prompts()`, which the lifespan calls once at startup (TR-0) to retire
+and forget every recorded prompt. A prompt Telegram no longer lets the bot delete is
+replaced by `_EXPIRED_PROMPT_TEXT`.
 
 Tests in [`tests/test_conversation.py`](../../tests/test_conversation.py) cover the
 categorize and ignore happy paths, stale/out-of-range/malformed and no-session
@@ -193,4 +221,9 @@ queue/drain behaviour (queue-then-begin-next, dedup, drain-until-empty), Back fr
 every step (and that the first and final choices can't be undone), in-place editing of a
 single live prompt with taps on superseded messages rejected, and the month override
 (next/prev, return to booking month, Jan/Dec edges, month kept across Back, month
-buttons only on the first question, Ignore unaffected).
+buttons only on the first question, Ignore unaffected), and the stale prompt cleanup
+(recorded once when sent, forgotten after categorize/ignore, kept after an abort,
+startup cleanup retires and forgets every recorded prompt under its recorded chat id,
+a prompt that can't be removed is kept for the next startup, an unreadable or
+unwritable record never breaks the conversation or the startup, and the
+prompt → restart → new prompt scenario end to end).

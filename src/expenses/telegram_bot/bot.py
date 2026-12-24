@@ -162,6 +162,30 @@ class ExpenseBot:
             # "Message is not modified" (e.g. a duplicate tap) is harmless; log and move on.
             logger.warning("could not edit message %s: %s", message_id, exc)
 
+    async def retire_prompt(self, chat_id: int, message_id: int, expired_text: str) -> None:
+        """Take a prompt nobody can answer any more out of the chat (FR-16).
+
+        Delete it; Telegram refuses that for a message older than 48 hours, so fall
+        back to editing it in place — ``expired_text`` and no keyboard (an edit without
+        ``reply_markup`` drops the buttons). If the edit is refused too (the message is
+        already gone), there is nothing left to do: log and return.
+
+        Any other error (network, the bot being blocked) propagates, so the caller
+        knows the prompt is still there."""
+        try:
+            await self._app.bot.delete_message(chat_id, message_id)
+            return
+        except BadRequest as exc:
+            logger.info(
+                "could not delete message %s (%s); marking it as expired", message_id, exc
+            )
+        try:
+            await self._app.bot.edit_message_text(
+                expired_text, chat_id=chat_id, message_id=message_id
+            )
+        except BadRequest as exc:
+            logger.warning("could not edit message %s either: %s", message_id, exc)
+
     # --- lifecycle ---
 
     def run_polling(self) -> None:

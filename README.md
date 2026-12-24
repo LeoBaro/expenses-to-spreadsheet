@@ -11,8 +11,9 @@ uv run expenses-serve
 ```
 
 Starts the FastAPI app (TR-0): builds the object graph, loads processed-transaction
-state, refreshes the Support/Ignore cache, starts Telegram long-polling, and starts
-the Enable Banking poll scheduler. See [docs/enable-banking-setup.md](docs/enable-banking-setup.md)
+state, refreshes the Support/Ignore cache, starts Telegram long-polling, removes the
+Telegram prompts a previous run left unanswered (FR-16), and starts the Enable Banking
+poll scheduler. See [docs/enable-banking-setup.md](docs/enable-banking-setup.md)
 for one-time bank-linking setup and `.env.example` for required configuration.
 
 ## Docker

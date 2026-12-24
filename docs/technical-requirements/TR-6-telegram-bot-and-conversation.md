@@ -6,7 +6,7 @@
 > and relays taps. Callback keying was finalized here as `f"{step}:{index}"`.
 
 ## Traceability
-- Functional requirements: FR-5 (auto-categorization notification), FR-6 (unknown-merchant workflow), FR-7 (categorize workflow), FR-8 (ignore workflow), FR-15 (undo)
+- Functional requirements: FR-5 (auto-categorization notification), FR-6 (unknown-merchant workflow), FR-7 (categorize workflow), FR-8 (ignore workflow), FR-15 (undo), FR-16 (retiring stale prompts)
 - Non-functional requirements: NFR-6 (interactions complete within seconds)
 - Architecture: [Telegram Bot](../architecture.md) (§6)
 
@@ -62,6 +62,7 @@ user.
 - Categorize flow (FR-7): present Primary → Secondary → merchant-substring options and return each selection to the Processor (the Processor performs the Support update, cache refresh, expense write and mark-processed).
 - Ignore flow (FR-8): present ignore-pattern candidates and return the selection to the Processor (which appends the pattern, refreshes cache, marks processed).
 - Render the Back (FR-15) and **< Prev month** / **Next month >** (FR-6.4) buttons the Processor asks for, and relay their taps like any other.
+- Retire a prompt the Processor points at (FR-16): delete it, or mark it as expired when Telegram refuses the deletion.
 
 ## Design Decisions
 - **Library (decided): python-telegram-bot (PTB v22).** Async; the bot wires PTB
@@ -89,6 +90,16 @@ user.
   order: options, month navigation, Done, Skip, Back. `send_options` returns the sent
   message id so the Processor can keep one live prompt per conversation and edit it in
   place (TR-2 DD-9/10/11). The Bot only renders these; what they do lives in TR-2.
+- **Retiring a prompt (decided, FR-16):** `retire_prompt(chat_id, message_id,
+  expired_text)` calls `deleteMessage`. Telegram refuses that for a message older than
+  **48 hours** (and for one that no longer exists) with a `BadRequest`; the Bot then
+  falls back to `editMessageText` with `expired_text` and **no** `reply_markup`, which
+  drops the inline keyboard (a bot may edit its own messages at any age). A
+  `BadRequest` on the edit too means nothing can be done to that message (deleted by
+  the user, chat gone): it is logged and the call returns normally. Any other error
+  (network, `Forbidden`) **propagates**, so the caller knows the prompt is still there
+  and can retry later. The Bot does not decide *which* messages are stale — the Bot API
+  cannot list a chat's history, so the Processor supplies the ids (TR-2 DD-12).
 - **Conversation state (decided elsewhere):** the *workflow* state (which transaction,
   step, partial selections) lives in the Processor (TR-2, `conversation.py`); the bot
   only routes a callback back to it.
@@ -106,7 +117,8 @@ The Bot itself is stateless beyond PTB's own machinery. The conversation/session
 `on_message(chat_id, text)`) and the outbound presenter surface (`send_message`,
 `send_options(chat_id, text, options, *, tag, done_label=None, skip_label=None,
 back_label=None, prev_label=None, next_label=None) -> message_id`, and
-`edit_options(chat_id, message_id, …)` with the same labels for in-place re-render),
+`edit_options(chat_id, message_id, …)` with the same labels for in-place re-render,
+plus `retire_prompt(chat_id, message_id, expired_text)` for FR-16),
 where each button's `callback_data` is `f"{tag}:{index}"` (or `f"{tag}:done"` /
 `f"{tag}:skip"` / `f"{tag}:back"` / `f"{tag}:prev"` / `f"{tag}:next"` for the action
 buttons).
@@ -130,7 +142,9 @@ buttons).
 - ✅ Does an in-flight unknown transaction block others? Yes — one active conversation,
   the rest queue FIFO (TR-2 DD-5).
 - ⏳ Timeout/abandonment behavior for a workflow the user never completes — still open
-  (no explicit expiry; the prompt just persists).
+  while the app keeps running (no explicit expiry; the prompt just persists). Across a
+  restart it is resolved by FR-16: the unanswered prompt is removed at startup and the
+  transaction is proposed again.
 
 ## Implementation
 Package [`src/expenses/telegram_bot/`](../../src/expenses/telegram_bot/) (named to avoid
@@ -138,7 +152,8 @@ clashing with PTB's `telegram` package):
 - [`bot.py`](../../src/expenses/telegram_bot/bot.py) — `ExpenseBot`: builds the PTB
   `Application`, registers `/start` + callback + message handlers that delegate to a
   `TelegramUpdateHandler` (the TR-2 orchestrator at runtime); outbound `send_message`
-  (FR-5) / `send_options` (FR-6/7/8, index-keyed keyboards); `run_polling()` for
+  (FR-5) / `send_options` (FR-6/7/8, index-keyed keyboards) / `retire_prompt` (FR-16:
+  delete, else edit to the expired text without a keyboard); `run_polling()` for
   standalone use (TR-0 drives it in-loop instead).
 - [`ports.py`](../../src/expenses/telegram_bot/ports.py) — `TelegramUpdateHandler`
   Protocol (implemented by TR-2's `ConversationOrchestrator`) + `LoggingUpdateHandler`
@@ -152,6 +167,10 @@ clashing with PTB's `telegram` package):
 Tests: [`tests/test_telegram_keyboards.py`](../../tests/test_telegram_keyboards.py) covers
 the index-keyed builder and the action-button rows/order; the interactive workflow itself is tested via TR-2's
 [`tests/test_conversation.py`](../../tests/test_conversation.py).
+[`tests/test_telegram_bot.py`](../../tests/test_telegram_bot.py) covers `retire_prompt`
+against a fake PTB application: plain delete, the fallback edit when deletion is
+refused (and that it carries no keyboard), giving up quietly when the message is gone,
+and network/`Forbidden` errors propagating without a fallback edit.
 
 Config: `EXPENSES_TELEGRAM_BOT_TOKEN`, `EXPENSES_TELEGRAM_CHAT_ID`. Tests cover the
 keyboard builder. The FR-5/6/7/8 message *content* and callback-keying land with TR-2.

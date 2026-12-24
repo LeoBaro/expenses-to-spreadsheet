@@ -34,6 +34,7 @@ from expenses.processor.ports import (
 from expenses.processor.processor import TransactionProcessor
 from expenses.sheets.client import GoogleSheetsClient
 from expenses.state.manager import StateManager
+from expenses.state.prompts import PendingPromptStore
 from expenses.telegram_bot.bot import ExpenseBot
 from expenses.telegram_bot.ports import LoggingUpdateHandler, TelegramUpdateHandler
 
@@ -100,6 +101,8 @@ class Components:
     poller: TransactionPoller
     scheduler: IntervalScheduler
     bot: ExpenseBot | None
+    # The interactive workflow, when Telegram is fully configured (lifespan: FR-16).
+    conversation: ConversationOrchestrator | None
 
 
 def build_components(settings: Settings) -> Components:
@@ -122,6 +125,7 @@ def build_components(settings: Settings) -> Components:
 
     # --- State (TR-7) ---
     state = StateManager(settings.state_file_path)
+    pending_prompts = PendingPromptStore(settings.pending_prompts_file_path)  # FR-16
 
     # --- Telegram (TR-6) + interactive workflow (TR-2, FR-6→8) ---
     #
@@ -137,7 +141,7 @@ def build_components(settings: Settings) -> Components:
 
     if settings.telegram_bot_token and settings.telegram_chat_id is not None:
         orchestrator = ConversationOrchestrator(
-            engine, sheets, cache, state, settings.telegram_chat_id
+            engine, sheets, cache, state, settings.telegram_chat_id, pending_prompts
         )
         update_handler: TelegramUpdateHandler = orchestrator
         bot = ExpenseBot.build(settings.telegram_bot_token, update_handler)
@@ -182,4 +186,5 @@ def build_components(settings: Settings) -> Components:
         poller=poller,
         scheduler=scheduler,
         bot=bot,
+        conversation=orchestrator,
     )

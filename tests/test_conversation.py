@@ -96,6 +96,8 @@ class _Presenter:
         self.sent = 0  # number of prompts sent as new messages
         self.edits = []  # message ids edited in place
         self.live_id = None
+        self.retired = []  # (chat_id, message_id, expired_text) — FR-16
+        self.retire_errors = {}  # message_id → exception to raise instead
 
     @property
     def last_done_label(self):
@@ -120,14 +122,38 @@ class _Presenter:
         self.labels = labels
         self.edits.append(message_id)
 
+    async def retire_prompt(self, chat_id, message_id, expired_text):
+        if message_id in self.retire_errors:
+            raise self.retire_errors[message_id]
+        self.retired.append((chat_id, message_id, expired_text))
+
     @property
     def last(self):
         return self.options[-1]
 
 
-def _make(engine):
+class _Prompts:
+    """In-memory pending-prompt record (the TR-7 store's contract)."""
+
+    def __init__(self, *prompts):
+        self.prompts = list(prompts)
+
+    def add(self, chat_id, message_id):
+        if (chat_id, message_id) not in self.prompts:
+            self.prompts.append((chat_id, message_id))
+
+    def discard(self, chat_id, message_id):
+        if (chat_id, message_id) in self.prompts:
+            self.prompts.remove((chat_id, message_id))
+
+    def all(self):
+        return list(self.prompts)
+
+
+def _make(engine, prompts=None):
     sheets, cache, state, presenter = _Sheets(), _Cache(), _State(), _Presenter()
-    orch = ConversationOrchestrator(engine, sheets, cache, state, CHAT)
+    prompts = _Prompts() if prompts is None else prompts
+    orch = ConversationOrchestrator(engine, sheets, cache, state, CHAT, prompts)
     orch.bind(presenter)
     return orch, sheets, cache, state, presenter
 
@@ -801,3 +827,145 @@ async def test_prompt_shows_how_many_transactions_are_waiting():
     await _tap_skip(orch, pres)  # tx-1 done → tx-2 starts, tx-3 still queued
     assert orch._active.transaction.id == "tx-2"
     assert "⏳ 1 more transaction waiting" in pres.last[0]
+
+
+# --- stale prompt cleanup (FR-16, DD-12) -------------------------------------------
+
+
+async def test_prompt_is_recorded_once_when_sent():
+    prompts = _Prompts()
+    orch, *_, pres = _make(_full_engine(), prompts)
+
+    await orch.handle_unknown(_txn())
+    assert prompts.all() == [(CHAT, pres.live_id)]
+
+    await _tap(orch, pres, 0)  # Categorize — an in-place edit, not a new message
+    await _tap_back(orch, pres)
+    assert prompts.all() == [(CHAT, pres.live_id)]
+
+
+async def test_prompt_is_forgotten_once_categorized():
+    prompts = _Prompts()
+    orch, sheets, _, state, pres = _make(_full_engine(), prompts)
+
+    await orch.handle_unknown(_txn())
+    await _tap(orch, pres, 0)  # Categorize
+    await _tap(orch, pres, 0)  # Food
+    await _tap(orch, pres, 0)  # Groceries
+    await _tap_skip(orch, pres)
+
+    assert state.is_processed("tx-1") and len(sheets.expenses) == 1
+    assert prompts.all() == []
+
+
+async def test_prompt_is_forgotten_once_ignored():
+    prompts = _Prompts()
+    orch, _, _, state, pres = _make(_full_engine(), prompts)
+
+    await orch.handle_unknown(_txn())
+    await _tap(orch, pres, 1)  # Ignore
+    await _tap_skip(orch, pres)
+
+    assert state.is_processed("tx-1")
+    assert prompts.all() == []
+
+
+async def test_aborted_prompt_stays_recorded():
+    """An aborted session leaves an unanswered prompt behind: keep it for cleanup."""
+    prompts = _Prompts()
+    orch, _, _, state, pres = _make(_Engine(primaries=[]), prompts)
+
+    await orch.handle_unknown(_txn())
+    await _tap(orch, pres, 0)  # Categorize → no primaries → abort
+
+    assert orch._active is None and not state.is_processed("tx-1")
+    assert prompts.all() == [(CHAT, pres.live_id)]
+
+
+async def test_clear_stale_prompts_retires_and_forgets_every_recorded_prompt():
+    # Recorded under the chat they were sent to, which need not be today's chat id.
+    prompts = _Prompts((CHAT, 7), (999, 8))
+    orch, *_, pres = _make(_full_engine(), prompts)
+
+    await orch.clear_stale_prompts()
+
+    assert [(chat, message) for chat, message, _ in pres.retired] == [(CHAT, 7), (999, 8)]
+    assert all("expired" in text for _, _, text in pres.retired)
+    assert prompts.all() == []
+    assert pres.sent == 0 and pres.messages == []  # nothing else is sent
+
+
+async def test_clear_stale_prompts_with_nothing_recorded_does_nothing():
+    orch, *_, pres = _make(_full_engine())
+    await orch.clear_stale_prompts()
+    assert pres.retired == []
+
+
+async def test_stale_prompt_that_cannot_be_removed_is_kept_for_the_next_startup():
+    prompts = _Prompts((CHAT, 7), (CHAT, 8))
+    orch, *_, pres = _make(_full_engine(), prompts)
+    pres.retire_errors[7] = RuntimeError("network down")
+
+    await orch.clear_stale_prompts()  # must not raise
+
+    assert [message for _, message, _ in pres.retired] == [8]  # the others still go
+    assert prompts.all() == [(CHAT, 7)]
+
+    del pres.retire_errors[7]
+    await orch.clear_stale_prompts()
+    assert prompts.all() == []
+
+
+async def test_clear_stale_prompts_survives_an_unreadable_record():
+    class _Broken(_Prompts):
+        def all(self):
+            raise OSError("disk gone")
+
+    orch, *_, pres = _make(_full_engine(), _Broken())
+    await orch.clear_stale_prompts()  # must not raise
+    assert pres.retired == []
+
+
+async def test_clear_stale_prompts_leaves_this_runs_live_prompt_alone():
+    prompts = _Prompts((CHAT, 7))
+    orch, *_, pres = _make(_full_engine(), prompts)
+    await orch.handle_unknown(_txn())
+
+    await orch.clear_stale_prompts()
+
+    assert [message for _, message, _ in pres.retired] == [7]
+    assert prompts.all() == [(CHAT, pres.live_id)]
+
+
+async def test_a_failing_record_does_not_break_the_conversation():
+    class _ReadOnly(_Prompts):
+        def add(self, chat_id, message_id):
+            raise OSError("read-only file system")
+
+        def discard(self, chat_id, message_id):
+            raise OSError("read-only file system")
+
+    orch, _, _, state, pres = _make(_full_engine(), _ReadOnly())
+
+    await orch.handle_unknown(_txn())
+    await _tap(orch, pres, 1)  # Ignore
+    await _tap_skip(orch, pres)
+
+    assert state.is_processed("tx-1") and orch._active is None
+
+
+async def test_restart_removes_the_old_prompt_and_asks_again():
+    """The FR-16 scenario end to end: prompt → shutdown → startup → new prompt."""
+    prompts = _Prompts()  # stands for the file that survives the restart
+    first, *_, first_pres = _make(_full_engine(), prompts)
+    await first.handle_unknown(_txn())
+    old_prompt = first_pres.live_id
+
+    second, _, _, state, pres = _make(_full_engine(), prompts)  # the restarted app
+    await second.clear_stale_prompts()
+    assert [(chat, message) for chat, message, _ in pres.retired] == [(CHAT, old_prompt)]
+    assert prompts.all() == []
+
+    await second.handle_unknown(_txn())  # the next poll proposes it again
+    assert not state.is_processed("tx-1")
+    assert prompts.all() == [(CHAT, pres.live_id)]

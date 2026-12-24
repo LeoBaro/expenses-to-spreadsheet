@@ -86,6 +86,11 @@ _IGNORE_SKIP_LABEL = "⏭ Skip — ignore without a pattern"
 _BACK_LABEL = "↩ Back"
 _PREV_MONTH_LABEL = "< Prev month"
 _NEXT_MONTH_LABEL = "Next month >"
+# Shown in place of a stale prompt that Telegram no longer lets the bot delete (FR-16).
+_EXPIRED_PROMPT_TEXT = (
+    "⌛ This prompt expired when the app restarted.\n"
+    "If the transaction still needs an answer, it is asked again in a new message."
+)
 
 
 @runtime_checkable
@@ -148,6 +153,21 @@ class Presenter(Protocol):
         prev_label: str | None = None,
         next_label: str | None = None,
     ) -> None: ...
+    async def retire_prompt(self, chat_id: int, message_id: int, expired_text: str) -> None:
+        """Remove a prompt from the chat (delete, else replace it by ``expired_text``
+        without buttons). Returns normally when nothing more can be done to the
+        message; raises when the attempt should be repeated later."""
+        ...
+
+
+@runtime_checkable
+class PendingPrompts(Protocol):
+    """State Manager (TR-7 DD-6) — the durable record of the prompts awaiting an
+    answer, as ``(chat_id, message_id)`` pairs (FR-16)."""
+
+    def add(self, chat_id: int, message_id: int) -> None: ...
+    def discard(self, chat_id: int, message_id: int) -> None: ...
+    def all(self) -> list[tuple[int, int]]: ...
 
 
 @dataclass
@@ -180,12 +200,14 @@ class ConversationOrchestrator:
         cache: RefreshableCache,
         state: ProcessedState,
         chat_id: int,
+        prompts: PendingPrompts,
     ) -> None:
         self._engine = engine
         self._sheets = sheets
         self._cache = cache
         self._state = state
         self._chat_id = chat_id
+        self._prompts = prompts
         self._bot: Presenter | None = None
         self._reprocess: ReprocessFn | None = None
 
@@ -209,6 +231,58 @@ class ConversationOrchestrator:
         if self._bot is None:  # pragma: no cover - a wiring error, never a runtime path
             raise RuntimeError("ConversationOrchestrator.bind(bot) was not called")
         return self._bot
+
+    # --- startup (called by the lifespan, before any polling) ---
+
+    async def clear_stale_prompts(self) -> None:
+        """FR-16: remove from the chat every prompt a previous run left unanswered.
+
+        Workflow state is in memory only, so those prompts can never be answered;
+        their transactions are still unprocessed and will be proposed again. A prompt
+        that cannot be removed right now (e.g. a network error) stays recorded and is
+        retried at the next startup. Never raises: cleanup must not block startup."""
+        async with self._lock:
+            try:
+                pending = self._prompts.all()
+            except Exception:  # noqa: BLE001 - cleanup is best-effort
+                logger.exception("could not read the pending prompts (cleanup skipped)")
+                return
+            live = self._active.message_id if self._active is not None else None
+            removed = 0
+            for chat_id, message_id in pending:
+                if chat_id == self._chat_id and message_id == live:
+                    continue  # this run's own prompt (only if called after startup)
+                try:
+                    await self._presenter.retire_prompt(
+                        chat_id, message_id, _EXPIRED_PROMPT_TEXT
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep it for the next startup
+                    logger.warning(
+                        "could not remove stale prompt %s (will retry at the next startup): %s",
+                        message_id,
+                        exc,
+                    )
+                    continue
+                self._forget_prompt(chat_id, message_id)
+                removed += 1
+            if removed:
+                logger.info("removed %d stale prompt(s) left by a previous run", removed)
+
+    def _record_prompt(self, chat_id: int, message_id: int) -> None:
+        """Remember a prompt that now awaits an answer. Best-effort: a failed write
+        only means this prompt won't be cleaned up after a restart."""
+        try:
+            self._prompts.add(chat_id, message_id)
+        except Exception:  # noqa: BLE001 - must not break the conversation
+            logger.exception("could not record pending prompt %s (ignored)", message_id)
+
+    def _forget_prompt(self, chat_id: int, message_id: int | None) -> None:
+        if message_id is None:
+            return
+        try:
+            self._prompts.discard(chat_id, message_id)
+        except Exception:  # noqa: BLE001 - must not break the conversation
+            logger.exception("could not forget pending prompt %s (ignored)", message_id)
 
     # --- UnknownTransactionHandler (called by the automatic path) ---
 
@@ -396,6 +470,8 @@ class ConversationOrchestrator:
             session.message_id = await self._presenter.send_options(
                 self._chat_id, text, options, tag=step.value, **labels
             )
+            if session.message_id is not None:
+                self._record_prompt(self._chat_id, session.message_id)  # FR-16
         else:
             await self._presenter.edit_options(
                 self._chat_id, message_id, text, options, tag=step.value, **labels
@@ -561,7 +637,7 @@ class ConversationOrchestrator:
             )
         )
         self._state.mark_processed(txn.id)  # FR-13 (after the write, DD-3)
-        self._clear(session)
+        self._complete(session)
 
         rule_line = f"Rule added: “{substring.lower()}”" if substring else "No reusable rule was added."
         await self._safe_notify(
@@ -578,16 +654,24 @@ class ConversationOrchestrator:
             await self._cache.refresh()  # FR-14
 
         self._state.mark_processed(txn.id)  # FR-8.6
-        self._clear(session)
+        self._complete(session)
 
         pattern_line = f"Pattern added: “{pattern}”" if pattern else "No reusable pattern was added."
         await self._safe_notify(f"🚫 Ignored “{txn.description}”\n{pattern_line}")
 
     async def _abort(self, session: Session, reason: str) -> None:
-        """Give up on a session without marking processed (it will be retried)."""
+        """Give up on a session without marking processed (it will be retried). Its
+        prompt stays recorded as pending: unanswered, it is removed at the next
+        startup (FR-16)."""
         logger.warning("aborting conversation for %s: %s", session.transaction.id, reason)
         self._clear(session)
         await self._safe_notify(f"⚠️ {reason}\nLeaving this transaction for later.")
+
+    def _complete(self, session: Session) -> None:
+        """The workflow was answered: end the session and stop tracking its prompt,
+        which is now history rather than a stale prompt (FR-16)."""
+        self._clear(session)
+        self._forget_prompt(self._chat_id, session.message_id)
 
     def _clear(self, session: Session) -> None:
         if self._active is session:

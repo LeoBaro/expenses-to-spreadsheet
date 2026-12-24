@@ -162,6 +162,7 @@ The Telegram Bot is responsible for all user interaction.
 - Collect category selections.
 - Collect merchant substring selections.
 - Collect ignore pattern selections.
+- Remove prompts left unanswered by a previous run (at startup).
 
 The Telegram Bot never performs business logic itself.
 
@@ -178,12 +179,13 @@ The State Manager guarantees idempotent processing.
 - Load processed transaction identifiers.
 - Persist processed transaction identifiers.
 - Check whether a transaction has already been processed.
+- Remember which Telegram prompts are awaiting an answer.
 
 ### Persistence
 
-The State Manager stores its data in a lightweight local file.
+The State Manager stores its data in lightweight local files.
 
-This file is considered runtime state and is not business data.
+These files are considered runtime state and are not business data.
 
 ---
 
@@ -319,7 +321,7 @@ Mark processed
 
 # Runtime Data
 
-The application maintains two kinds of runtime data.
+The application maintains three kinds of runtime data.
 
 ## In-memory Cache
 
@@ -347,6 +349,18 @@ Purpose:
 - Guarantee idempotent processing.
 - Prevent duplicate expense insertion.
 - Prevent duplicate Telegram notifications.
+
+---
+
+## Pending Prompts File
+
+Contains:
+
+- Telegram prompts awaiting an answer (chat id, message id)
+
+Purpose:
+
+- Remove, at startup, the prompts a previous run left unanswered.
 
 ---
 

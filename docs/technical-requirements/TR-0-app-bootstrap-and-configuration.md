@@ -6,7 +6,7 @@
 > inbound updates).
 
 ## Traceability
-- Functional requirements: FR-2 (configurable spreadsheet identifier, dynamic config load)
+- Functional requirements: FR-2 (configurable spreadsheet identifier, dynamic config load), FR-16 (startup trigger for the stale prompt cleanup)
 - Non-functional requirements: NFR-1 (Python/FastAPI), NFR-7 (single Docker container), NFR-8 (uv)
 - Architecture: application composition (spans all components in [architecture.md](../architecture.md))
 
@@ -51,7 +51,7 @@ flowchart TB
     SETTINGS -->|"validated config"| ROOT
     LIFE -->|"run on startup"| ROOT
     ROOT -.->|"construct & inject"| COMPONENTS
-    LIFE -.->|"build cache · load state · start scheduler"| COMPONENTS
+    LIFE -.->|"build cache · load state · clear stale prompts · start scheduler"| COMPONENTS
 
     classDef ext fill:#f5f0ff,stroke:#7c3aed,stroke-width:1px,color:#000;
     classDef other fill:#eef6ff,stroke:#2563eb,stroke-width:1px,color:#000;
@@ -69,7 +69,7 @@ seven (per the Composition Root decision).
 ## Responsibilities
 - Load runtime configuration (env vars / config file) and validate it at startup.
 - Compose and inject the concrete components (Poller, Processor, Engine, Sheets Client, Cache, Bot, State).
-- Trigger startup actions: initial cache build (FR-14), state-file load (FR-13), poller start (FR-1).
+- Trigger startup actions: initial cache build (FR-14), state-file load (FR-13), stale prompt cleanup (FR-16), poller start (FR-1).
 - Expose FastAPI app (health endpoint; Telegram webhook if webhook mode is chosen — see TR-6).
 
 ## Design Decisions
@@ -88,7 +88,11 @@ seven (per the Composition Root decision).
   config. (Resolves the open question below.)
 - **Lifecycle (decided):** the Composition Root runs inside the FastAPI `lifespan`.
   Startup order is **build graph → load state (FR-13) → build cache (FR-14) → start
-  Telegram polling → start poll scheduler (FR-1)**; shutdown reverses it (stop
+  Telegram polling → clear stale prompts (FR-16) → start poll scheduler (FR-1)**. The
+  cleanup needs a started bot, and it runs before the scheduler so that every recorded
+  prompt is certain to come from a previous run (no transaction has been proposed
+  yet). It never raises (TR-2 DD-12) and is skipped when the interactive workflow is
+  not wired (no bot token or chat id). Shutdown reverses the order (stop
   scheduler → stop bot → close the shared `httpx` client). Telegram runs in the app's
   own event loop via `initialize`/`start`/`updater.start_polling` (not PTB's
   `run_polling`, which would own the loop).
@@ -179,7 +183,9 @@ seven (per the Composition Root decision).
 The full settings schema lives in [`config.py`](../../src/expenses/config.py):
 Enable Banking (base url, application id, private-key path, account UID, status
 filter, redirect url), polling (interval, lookback, expected currency), Google Sheets
-(credentials path, spreadsheet id, Support/Ignore tab names), state-file path, HTTP
+(credentials path, spreadsheet id, Support/Ignore tab names), state-file path,
+pending-prompts file path (`EXPENSES_PENDING_PROMPTS_FILE_PATH`, default
+`state/pending_prompts.json` — same directory, so the same durable volume, FR-16), HTTP
 server host/port, and Telegram (bot token, chat id). Stop words are **not** here — see
 the config-vs-spreadsheet decision. The Composition Root exposes an assembled
 `Components` dataclass (held on `app.state`) so the lifespan can drive startup/shutdown
@@ -193,6 +199,7 @@ and `/health` can report cache size.
 | `EXPENSES_EB_PRIVATE_KEY_PATH` | Host / orchestrator secret | Mounted, read-only | Enable Banking RS256 private key (TR-1). |
 | `EXPENSES_*` env vars / `.env` | Host / orchestrator env, or a mounted `.env` | Env injection or mounted, read-only | Non-secret and secret-by-reference config (`Settings`). |
 | `state_file_path` (default `state/processed_transactions.log`) | Named/bind volume | Mounted, read-write, **durable** | FR-13 idempotency state (TR-7) — must survive restarts/redeploys. |
+| `pending_prompts_file_path` (default `state/pending_prompts.json`) | Same volume as the state file | Mounted, read-write, durable | FR-16 record of unanswered Telegram prompts (TR-7 DD-6). Losing it only leaves a stale message in the chat. |
 | `server_port` (default 8000) | — | Not published by default | Health checked in-container via Docker `HEALTHCHECK`; publishing is an optional deployment choice. |
 
 ## Interfaces
@@ -227,11 +234,14 @@ All other TRs depend on this for wiring; this depends on none of them at design 
 ## Implementation
 Package [`src/expenses/bootstrap/`](../../src/expenses/bootstrap/):
 - [`composition.py`](../../src/expenses/bootstrap/composition.py) — `build_components()`
-  (the Composition Root: constructs & injects the whole graph), the `Components`
-  dataclass, and `PollCycle` (consent-expiry watchdog).
+  (the Composition Root: constructs & injects the whole graph, including the
+  `PendingPromptStore` handed to the conversation orchestrator), the `Components`
+  dataclass (its `conversation` field is the orchestrator, or `None` when the
+  interactive workflow isn't wired), and `PollCycle` (consent-expiry watchdog).
 - [`app.py`](../../src/expenses/bootstrap/app.py) — `create_app()` FastAPI factory +
   `lifespan` (startup/shutdown ordering, Telegram in-loop start/stop with startup
-  network retries and one-line polling-error logging) + `/health`. Tested in
+  network retries and one-line polling-error logging, then `_clear_stale_prompts`
+  for FR-16 before the scheduler starts) + `/health`. Tested in
   [`tests/test_bootstrap_telegram_startup.py`](../../tests/test_bootstrap_telegram_startup.py).
 - [`logging_setup.py`](../../src/expenses/logging_setup.py) — `configure_logging()`,
   shared by every `expenses-*` entry point; keeps `httpx`/`httpcore` at WARNING so

@@ -1,9 +1,10 @@
 # TR-7. State Manager
 
-> Status: Specified & **implemented** (unit-tested).
+> Status: Specified & **implemented** (unit-tested), including the FR-16
+> pending-prompt record (DD-6).
 
 ## Traceability
-- Functional requirements: FR-13 (processed transaction state / idempotency)
+- Functional requirements: FR-13 (processed transaction state / idempotency), FR-16 (record of pending Telegram prompts)
 - Non-functional requirements: NFR-3 (lightweight local runtime state), NFR-7 (single container)
 - Architecture: [State Manager](../architecture.md) (§7)
 
@@ -12,6 +13,10 @@ Guarantees idempotent processing (FR-13) by tracking processed transaction ident
 in a lightweight local file. It is the single authority for "have we handled this
 transaction before?". This is **runtime state, not business data** — it is never
 written to Google Sheets and can be reasoned about independently of the spreadsheet.
+
+It also keeps the second, much smaller piece of runtime state: the **pending-prompt
+record** (FR-16) — which Telegram prompts are awaiting an answer — so a restarted
+application can find and remove them (DD-6).
 
 ---
 
@@ -33,9 +38,11 @@ flowchart TB
         direction TB
         INDEX["In-memory index<br/><i>set of processed ids, O(1) lookup</i>"]
         STORE["Durable store<br/><i>append-only log; load on startup,<br/>append + fsync on mark</i>"]
+        PROMPTS["Pending-prompt record<br/><i>tiny file, rewritten atomically</i>"]
     end
 
     FILE[("State file<br/>(local volume)")]
+    PFILE[("Pending-prompts file<br/>(local volume)")]
     TR0["Bootstrap / Config<br/>(TR-0)"]
 
     TR1 -->|"already processed?"| INDEX
@@ -43,11 +50,13 @@ flowchart TB
     TR2 -->|"mark processed"| STORE
     STORE <-->|"append (fsync) · load"| FILE
     STORE -->|"add id · replay on load"| INDEX
+    TR2 -->|"record · forget · list prompts"| PROMPTS
+    PROMPTS <-->|"read · atomic rewrite"| PFILE
     TR0 -.->|"state-file path · startup load"| STORE
 
     classDef ext fill:#f5f0ff,stroke:#7c3aed,stroke-width:1px,color:#000;
     classDef other fill:#eef6ff,stroke:#2563eb,stroke-width:1px,color:#000;
-    class FILE ext;
+    class FILE,PFILE ext;
     class TR1,TR2,TR0 other;
 ```
 
@@ -55,7 +64,8 @@ flowchart TB
 callers; the **purple** node is the local state file (the durability boundary). Reads
 (`already processed?`) hit the **in-memory index** only; `mark processed` goes to the
 **durable store** first (append + fsync) and *then* updates the index — the ordering
-behind the FR-13 "immediately persisted" guarantee.
+behind the FR-13 "immediately persisted" guarantee. The **pending-prompt record** is
+independent of both: its own file, no in-memory mirror (DD-6).
 
 ---
 
@@ -106,6 +116,23 @@ A malformed trailing record (e.g. a partial line from a crash mid-append) is tol
 at load: the reader skips unparseable trailing bytes rather than failing startup.
 Fully unreadable files fail loudly (misconfiguration), not silently.
 
+### DD-6. Pending-prompt record (FR-16)
+A separate store, in its own file next to the state file, holding the Telegram
+prompts that are awaiting an answer as `(chat id, message id)` pairs.
+- **Not the append-only log.** Entries are *removed* when a workflow completes, and
+  the set is tiny (normally zero or one entry, DD-5 of TR-2 allows one live prompt),
+  so the file is a small JSON document **rewritten whole and atomically** (write a
+  temporary file, fsync, `os.replace`) — a crash leaves either the old or the new
+  version, never a torn one.
+- **No in-memory mirror.** Every operation reads the file; it happens once or twice
+  per conversation, so there is nothing to optimize and nothing to load at startup.
+- **The chat id is stored with the message id.** Message ids are only meaningful
+  inside one chat; if `EXPENSES_TELEGRAM_CHAT_ID` changes between runs, cleanup must
+  still target the chat the prompt was sent to, never the same number in another chat.
+- **Corruption is tolerated, not fatal** (unlike DD-5): a missing, unreadable or
+  malformed file reads as *no pending prompts*, with a warning. The worst outcome is a
+  leftover message in the chat, which must never stop the application from starting.
+
 ---
 
 ## Data Model / Interface Contract
@@ -122,17 +149,26 @@ Public API (conceptual):
 | `is_processed(id) -> bool` | Pure in-memory membership check; no I/O. |
 | `mark_processed(id)` | Durably append (DD-2), then add to the in-memory set. Safe to call with an already-present id (no-op append avoidance or harmless duplicate). |
 
+Pending-prompt record (DD-6) — persisted as `{"prompts": [{"chat_id": …, "message_id": …}]}`:
+
+| Operation | Contract |
+|-----------|----------|
+| `add(chat_id, message_id)` | Record a prompt that now awaits an answer. No-op if already recorded. |
+| `discard(chat_id, message_id)` | Forget a prompt (answered, or removed from the chat). No-op if absent. |
+| `all() -> list[(chat_id, message_id)]` | Every recorded prompt, oldest first. Empty for a missing or unreadable file. |
+
 ---
 
 ## Interfaces
 - **Inbound — read:** Transaction Poller (TR-1) and Transaction Processor (TR-2) call `is_processed`.
 - **Inbound — write:** Transaction Processor (TR-2) and Telegram workflow (TR-6) call `mark_processed` after a successful ignore (FR-4/FR-8) or expense write (FR-5/FR-7/FR-12).
+- **Inbound — pending prompts:** the Processor's conversation orchestrator (TR-2 DD-12) calls `add` / `discard` / `all`.
 - **Outbound:** local filesystem only. No network, no Sheets.
 
 ---
 
 ## Dependencies
-- TR-0 — state-file path / naming scheme, and the durable volume it lives on (Docker packaging decision, NFR-7).
+- TR-0 — state-file path / naming scheme, the pending-prompts file path, and the durable volume both live on (Docker packaging decision, NFR-7).
 - Consumed by TR-1, TR-2, TR-6.
 
 ---
@@ -165,3 +201,15 @@ file and blank/partial lines (DD-5). Config: `EXPENSES_STATE_FILE_PATH` (default
 port. Tests in [`tests/test_state_manager.py`](../../tests/test_state_manager.py) cover
 persistence across instances, idempotent marking, immediate append, and corruption
 tolerance.
+
+[`src/expenses/state/prompts.py`](../../src/expenses/state/prompts.py) —
+`PendingPromptStore(path)` with `add(chat_id, message_id)`, `discard(chat_id,
+message_id)`, `all()` (DD-6). Synchronous, no in-memory mirror; every write replaces
+the JSON file atomically (temporary file + `os.fsync` + `os.replace`) and creates the
+parent directory; a missing, corrupt or oddly shaped file reads as empty and malformed
+entries are skipped, each with a warning. Config: `EXPENSES_PENDING_PROMPTS_FILE_PATH`
+(default `state/pending_prompts.json`, gitignored with the rest of `state/`). Satisfies
+the conversation orchestrator's `PendingPrompts` port. Tests in
+[`tests/test_pending_prompts.py`](../../tests/test_pending_prompts.py) cover ordering,
+persistence across instances, idempotent add/discard, the chat id being part of the
+key, the file format, no temporary file left behind, and corruption tolerance.

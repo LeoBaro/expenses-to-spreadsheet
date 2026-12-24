@@ -8,7 +8,12 @@ from types import SimpleNamespace
 import pytest
 from telegram.error import Conflict, InvalidToken, NetworkError, TimedOut
 
-from expenses.bootstrap.app import _start_bot, log_polling_error, retry_on_network_error
+from expenses.bootstrap.app import (
+    _clear_stale_prompts,
+    _start_bot,
+    log_polling_error,
+    retry_on_network_error,
+)
 
 
 class _Flaky:
@@ -95,3 +100,21 @@ def test_polling_network_error_is_a_warning_and_conflict_an_error(caplog):
     assert net.levelno == logging.WARNING and "network error" in net.getMessage()
     assert conflict.levelno == logging.ERROR and "other getUpdates" in conflict.getMessage()
     assert not any(r.exc_info for r in caplog.records)  # no tracebacks
+
+
+# --- stale prompt cleanup at startup (FR-16) -----------------------------------------
+
+
+async def test_startup_clears_stale_prompts_when_the_workflow_is_wired():
+    calls = []
+
+    async def clear_stale_prompts():
+        calls.append("cleared")
+
+    conversation = SimpleNamespace(clear_stale_prompts=clear_stale_prompts)
+    await _clear_stale_prompts(SimpleNamespace(conversation=conversation))
+    assert calls == ["cleared"]
+
+
+async def test_startup_skips_the_cleanup_without_an_interactive_workflow():
+    await _clear_stale_prompts(SimpleNamespace(conversation=None))  # must not raise

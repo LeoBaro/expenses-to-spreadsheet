@@ -116,25 +116,6 @@ If no merchant rule matches:
 
 ---
 
--------------|-----------------|
-| Primary Category (FR-7.1) | Categorize / Ignore (FR-6) |
-| Secondary Category (FR-7.2) | Primary Category |
-| Merchant rule (FR-7.4) | Secondary Category |
-| Ignore pattern (FR-8.3) | Categorize / Ignore (FR-6) |
-
-The undone choice is forgotten (e.g. words selected for a merchant rule are cleared).
-The selected month (FR-6.4) is kept.
-
-The **final** choice — creating a rule/pattern or **Skip** (FR-7.4, FR-8.3) — cannot be
-undone: it is the only step that writes to the spreadsheet. No earlier step writes
-anything, so Back never has to roll back data.
-
-The merchant-rule and ignore-pattern questions shall be shown even when there are no
-candidates (offering only **Skip** and **Back**), so the previous choice can always be
-undone.
-
----
-
 ## FR-7. Categorization Workflow
 
 If the user selects **Categorize**, the application shall:
@@ -317,4 +298,50 @@ offer a **Back** action that undoes the choice made on the previous question and
 presents that question again:
 
 | Current question | Back returns to |
-|--
+|---------------|-----------------|
+| Primary Category (FR-7.1) | Categorize / Ignore (FR-6) |
+| Secondary Category (FR-7.2) | Primary Category |
+| Merchant rule (FR-7.4) | Secondary Category |
+| Ignore pattern (FR-8.3) | Categorize / Ignore (FR-6) |
+
+The undone choice is forgotten (e.g. words selected for a merchant rule are cleared).
+The selected month (FR-6.4) is kept.
+
+The **final** choice — creating a rule/pattern or **Skip** (FR-7.4, FR-8.3) — cannot be
+undone: it is the only step that writes to the spreadsheet. No earlier step writes
+anything, so Back never has to roll back data.
+
+The merchant-rule and ignore-pattern questions shall be shown even when there are no
+candidates (offering only **Skip** and **Back**), so the previous choice can always be
+undone.
+
+---
+
+## FR-16. Stale Prompt Cleanup on Startup
+
+An unknown-merchant prompt (FR-6 → FR-8) can only be answered by the application run
+that sent it: workflow state is not kept across restarts, so after a restart the
+prompt's buttons no longer do anything, and the transaction is proposed again with a
+new prompt (it was never marked as processed).
+
+On startup, before retrieving transactions, the application shall remove from the
+Telegram chat every prompt left unanswered by a previous run:
+
+- the prompt message shall be **deleted**;
+- if Telegram refuses the deletion (it does not let a bot delete a message older than
+  48 hours), the message shall instead be edited in place: its buttons are removed and
+  its text states that the prompt has expired;
+- if the message cannot be changed at all (e.g. the user already deleted it), the
+  application shall carry on. Cleanup shall never prevent the application from
+  starting.
+
+To make this possible the application shall remember, in a local runtime state file
+(NFR-3), which prompt messages are awaiting an answer. A prompt stops being remembered
+once the user completes its workflow (the transaction is categorized or ignored).
+
+Only unanswered prompts are removed. Informational notifications (FR-5) and the
+messages of completed workflows stay in the chat. The transactions behind the removed
+prompts are not affected: they remain unprocessed and are proposed again (FR-6).
+
+Prompts sent before this requirement was implemented are not remembered and cannot be
+removed automatically.
